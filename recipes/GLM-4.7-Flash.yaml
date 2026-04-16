@@ -12,12 +12,12 @@ model:
   model_path: ""                            # Set by VLLM_MODEL_PATH env var or NVMe staging
   tensor_parallel_size: 2
   gpu_memory_utilization: 0.92
-  max_model_len: 131072
+  max_model_len: 16384
   dtype: "auto"
   trust_remote_code: true
   temperature: 0.2
-  max_tokens: 16384
-  enforce_eager: true                       # Workaround for Hopper TMA descriptor crash
+  max_tokens: 8192
+  enforce_eager: false                       # Workaround for Hopper TMA descriptor crash
 
 # === vLLM server settings (Phase 2 only) ===
 server:
