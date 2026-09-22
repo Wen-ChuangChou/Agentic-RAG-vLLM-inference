@@ -35,6 +35,7 @@ from utils.offline_runner import (
     build_rag_prompts,
     build_judge_prompts,
     run_offline_batch,
+    run_offline_dp_batch,
     save_phase_results,
     load_phase_results,
 )
@@ -64,6 +65,99 @@ def _resolve_model_path(config: dict) -> str:
     cfg_path = config.get("model", {}).get("model_path", "")
     model_id = config["model"]["model_id"]
     return env_path or cfg_path or model_id
+
+
+# Plumbing flags that VLLMServerManager derives itself and that must NOT be
+# forwarded to the offline LLM. Leaving them in extra_args would make the two
+# phases disagree about the parallelism layout.
+# Value-taking flags ("--flag value"); these consume the following token.
+_SERVER_ONLY_VALUE_ARGS = frozenset({
+    "--max-num-seqs",
+    "--all2all-backend",
+    "--data-parallel-size",
+    "--data-parallel-size-local",
+    "--data-parallel-start-rank",
+    "--data-parallel-rank",
+    "--data-parallel-address",
+    "--data-parallel-rpc-port",
+    "--data-parallel-backend",
+    "--nnodes",
+    "--node-rank",
+    "--model",
+    "--served-model-name",
+    "--port",
+    "--host",
+    "--api-key",
+    "--tensor-parallel-size",
+    "--gpu-memory-utilization",
+    "--max-model-len",
+    "--dtype",
+})
+
+# Boolean flags; these must not consume the following token.
+_SERVER_ONLY_FLAGS = frozenset({
+    "--enable-expert-parallel",
+    "--data-parallel-hybrid-lb",
+    "--data-parallel-external-lb",
+    "--headless",
+    "--trust-remote-code",
+    "--enable-prefix-caching",
+    "--disable-custom-all-reduce",
+})
+
+
+def _split_extra_args(extra_args, model_cfg):
+    """Split recipe ``server.extra_args`` into typed values and leftovers.
+
+    Recipes may still express these flags via ``extra_args`` (vLLM's own CLI
+    spelling). They are promoted to first-class settings so the offline phases
+    and the structured diagnostics use the same values.
+
+    Returns:
+        (expert_parallel, all2all_backend, max_num_seqs, leftover_args)
+    """
+    expert_parallel = bool(model_cfg.get("enable_expert_parallel", False))
+    all2all_backend = model_cfg.get("all2all_backend")
+    max_num_seqs = model_cfg.get("max_num_seqs")
+    leftover = []
+
+    tokens = list(extra_args or [])
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        # Support both "--flag value" and "--flag=value" spellings.
+        name, sep, inline = tok.partition("=")
+
+        if name == "--enable-expert-parallel":
+            expert_parallel = True
+            i += 1
+        elif name in ("--all2all-backend", "--max-num-seqs"):
+            if sep:
+                value = inline
+                i += 1
+            else:
+                value = tokens[i + 1] if i + 1 < len(tokens) else ""
+                i += 2
+            if name == "--all2all-backend":
+                all2all_backend = value
+            else:
+                try:
+                    max_num_seqs = int(value)
+                except ValueError:
+                    leftover.append(tok)
+        elif name in _SERVER_ONLY_FLAGS:
+            # Derived by VLLMServerManager; drop so it is not applied to the
+            # offline LLM or duplicated on the server command line.
+            i += 1
+        elif name in _SERVER_ONLY_VALUE_ARGS:
+            # Structural flags are rebuilt by VLLMServerManager; drop the flag
+            # and its value (unless it was given as --flag=value).
+            i += 1 if sep else 2
+        else:
+            leftover.append(tok)
+            i += 1
+
+    return expert_parallel, all2all_backend, max_num_seqs, leftover
 
 
 def _gpu_cleanup(label: str = "",
@@ -133,6 +227,114 @@ def _gpu_cleanup(label: str = "",
     ]
     print(f"WARNING: GPU memory cleanup timed out after {timeout}s "
           f"(free GiB: [{', '.join(free_gb)}]).  Proceeding anyway.")
+
+
+# -------------------------------------------------------------------
+#  Phase 1 engine configuration (single-process + data-parallel)
+# -------------------------------------------------------------------
+
+def _offline_llm_kwargs(config, model_id) -> dict:
+    """Build ``create_offline_llm`` kwargs for Phase 1 (no DP arguments).
+
+    Kept in one place so the single-process and the data-parallel paths create
+    an identical engine: :func:`run_offline_dp_batch` forwards this dict, plus
+    the per-rank DP arguments, to every replica.
+    """
+    model_cfg = config["model"]
+    return dict(
+        model_id=model_id,
+        tensor_parallel_size=model_cfg.get("tensor_parallel_size", 2),
+        gpu_memory_utilization=model_cfg.get("gpu_memory_utilization", 0.92),
+        max_model_len=model_cfg.get("phase1_max_model_len",
+                                    model_cfg.get("max_model_len", 131072)),
+        trust_remote_code=model_cfg.get("trust_remote_code", True),
+        dtype=model_cfg.get("dtype", "auto"),
+        enforce_eager=model_cfg.get("enforce_eager", False),
+        quantization=model_cfg.get("quantization"),
+        kv_cache_dtype=model_cfg.get("kv_cache_dtype"),
+        # Expert parallelism / all2all must match the Phase 2 server so both
+        # phases use the same MoE communication layout.
+        enable_expert_parallel=model_cfg.get("enable_expert_parallel", False),
+        all2all_backend=model_cfg.get("all2all_backend"),
+        # Hybrid Mamba/SSM models (e.g. Qwen3.8-Flash-Next) need an explicit
+        # cap: each decode sequence consumes a Mamba cache block, while vLLM's
+        # offline default is 1024 seqs on >=70 GiB GPUs.
+        max_num_seqs=model_cfg.get("max_num_seqs"),
+    )
+
+
+def _resolve_offline_dp(config, checkpoints_dir):
+    """Derive the offline Phase-1 data-parallel layout from the recipe.
+
+    Phase 1 uses ``vllm.LLM`` (offline/SPMD DP), where **one process is one DP
+    replica** — unlike Phase 2, where a single server process fans work out to
+    ``data_parallel_size`` replicas internally. The recipe is the single source
+    of truth for the layout (``server.data_parallel_size`` /
+    ``data_parallel_size_local`` / ``nnodes``) so both phases shard the MoE
+    experts identically; only the per-node placement comes from the SLURM
+    launcher via ``VLLM_NODE_RANK`` / ``VLLM_DP_START_RANK`` /
+    ``VLLM_DP_ADDRESS`` / ``VLLM_DP_RPC_PORT``.
+
+    Returns ``None`` when the recipe does not request DP (``dp_size <= 1``), in
+    which case Phase 1 runs single-process as before.
+    """
+    server_cfg = config.get("server", {})
+    dp_size = int(server_cfg.get("data_parallel_size", 1) or 1)
+    if dp_size <= 1:
+        return None
+
+    model_name = config["model"]["model_id"].split("/")[-1]
+    nnodes = int(server_cfg.get("nnodes", 1) or 1)
+
+    dp_local_raw = server_cfg.get("data_parallel_size_local")
+    if dp_local_raw:
+        dp_size_local = int(dp_local_raw)
+    elif nnodes > 1:
+        # Sensible fallback: spread the ranks evenly over the nodes.
+        dp_size_local = dp_size // nnodes
+    else:
+        dp_size_local = dp_size
+
+    node_rank = int(os.environ.get(
+        "VLLM_NODE_RANK", os.environ.get("SLURM_NODEID", 0)) or 0)
+    dp_start_rank = os.environ.get("VLLM_DP_START_RANK")
+    dp_start_rank = (int(dp_start_rank) if dp_start_rank
+                     else node_rank * dp_size_local)
+
+    master_ip = (os.environ.get("VLLM_DP_ADDRESS")
+                 or server_cfg.get("data_parallel_address") or "127.0.0.1")
+    master_port = (os.environ.get("VLLM_DP_RPC_PORT")
+                   or server_cfg.get("data_parallel_rpc_port"))
+    master_port = int(master_port) if master_port else None
+
+    local_ranks = set(range(dp_start_rank, dp_start_rank + dp_size_local))
+    remote_ranks = [r for r in range(dp_size) if r not in local_ranks]
+
+    return {
+        "dp_size": dp_size,
+        "dp_size_local": dp_size_local,
+        "dp_start_rank": dp_start_rank,
+        "node_rank": node_rank,
+        "nnodes": nnodes,
+        "master_ip": master_ip,
+        "master_port": master_port,
+        "remote_ranks": remote_ranks,
+        # Only node_rank 0 owns the pipeline, so only it reassembles results.
+        # Every other node runs its replicas and publishes shards on shared
+        # storage, then returns to let the launcher tear it down.
+        "collect": node_rank == 0,
+        "shard_dir": Path(checkpoints_dir) / "_offline_dp" / model_name,
+    }
+
+
+def _phase1_records(eval_dataset, generated) -> list:
+    """Pair each prompt's answer with its dataset metadata."""
+    return [{
+        "question": eval_dataset[i]["question"],
+        "true_answer": eval_dataset[i]["answer"],
+        "source_doc": eval_dataset[i]["source_doc"],
+        "generated_answer": str(a),
+    } for i, a in enumerate(generated)]
 
 
 # ===================================================================
@@ -209,6 +411,10 @@ def phase1_offline_batch(config, eval_dataset, retriever_tool,
         enforce_eager=model_cfg.get("enforce_eager", False),
         quantization=model_cfg.get("quantization"),
         kv_cache_dtype=model_cfg.get("kv_cache_dtype"),
+        # Expert parallelism / all2all must match the Phase 2 server so both
+        # phases use the same MoE communication layout.
+        enable_expert_parallel=model_cfg.get("enable_expert_parallel", False),
+        all2all_backend=model_cfg.get("all2all_backend"),
         # Hybrid Mamba/SSM models (e.g. Qwen3.8-Flash-Next) need an explicit
         # cap: each decode sequence consumes a Mamba cache block, while vLLM's
         # offline default is 1024 seqs on >=70 GiB GPUs.
@@ -285,6 +491,100 @@ def phase1_offline_batch(config, eval_dataset, retriever_tool,
 # ===================================================================
 
 
+def _build_phase2_server_manager(config):
+    """Construct the Phase 2 ``VLLMServerManager`` from a recipe.
+
+    Shared by the normal pipeline (which starts the server inline) and the
+    headless-worker entrypoint used by the multi-node SLURM launcher, so both
+    nodes emit an identical vLLM command apart from node placement.
+    """
+    model_cfg = config["model"]
+    server_cfg = config.get("server", {})
+
+    expert_parallel, all2all_backend, max_num_seqs, leftover_args = (
+        _split_extra_args(server_cfg.get("extra_args", []), model_cfg))
+
+    if max_num_seqs is not None:
+        leftover_args = ["--max-num-seqs", str(max_num_seqs)] + leftover_args
+
+    return VLLMServerManager(
+        model_id=_resolve_model_path(config),
+        served_model_name=model_cfg["model_id"],
+        port=server_cfg.get("port", 8000),
+        api_key=server_cfg.get("api_key", "ai4all"),
+        tensor_parallel_size=model_cfg.get("tensor_parallel_size", 2),
+        gpu_memory_utilization=model_cfg.get("gpu_memory_utilization", 0.92),
+        max_model_len=model_cfg.get("phase2_max_model_len",
+                                    model_cfg.get("max_model_len", 131072)),
+        dtype=model_cfg.get("dtype", "auto"),
+        trust_remote_code=model_cfg.get("trust_remote_code", True),
+        enable_prefix_caching=True,
+        data_parallel_size=server_cfg.get("data_parallel_size", 1),
+        data_parallel_size_local=server_cfg.get("data_parallel_size_local"),
+        data_parallel_start_rank=server_cfg.get("data_parallel_start_rank"),
+        data_parallel_rank=server_cfg.get("data_parallel_rank"),
+        data_parallel_address=server_cfg.get("data_parallel_address"),
+        data_parallel_rpc_port=server_cfg.get("data_parallel_rpc_port"),
+        data_parallel_backend=server_cfg.get("data_parallel_backend", "mp"),
+        data_parallel_hybrid_lb=server_cfg.get("data_parallel_hybrid_lb",
+                                               False),
+        data_parallel_external_lb=server_cfg.get("data_parallel_external_lb",
+                                                 False),
+        enable_expert_parallel=expert_parallel,
+        all2all_backend=all2all_backend,
+        headless=server_cfg.get("headless", False),
+        nnodes=server_cfg.get("nnodes", 1),
+        node_rank=server_cfg.get("node_rank", 0),
+        extra_args=leftover_args,
+        host=server_cfg.get("host", "0.0.0.0"),
+        log_dir=server_cfg.get("log_dir"),
+        health_timeout=server_cfg.get("health_timeout", 600),
+        profile_imports=server_cfg.get("profile_imports", False),
+    )
+
+
+def serve_headless_worker(config) -> None:
+    """Run this node as a headless DP worker and block until terminated.
+
+    Used by the multi-node SLURM launcher for every node that is *not* the
+    head: a headless rank joins the DP group and serves the all2all/EP traffic
+    but exposes no HTTP API. It stays alive for the duration of the job.
+    """
+    server = _build_phase2_server_manager(config)
+    if not server.headless:
+        raise SystemExit(
+            "--headless-worker was requested but the resolved configuration is "
+            "not headless. Check VLLM_HEADLESS / node_rank / SLURM_NODEID.")
+    if server.data_parallel_address is None and server.data_parallel_backend == "mp":
+        raise SystemExit(
+            "--headless-worker requires --data-parallel-address "
+            "(set VLLM_DP_ADDRESS to the head node IP).")
+
+    print("=" * 60)
+    print(" vLLM headless DP worker")
+    print("=" * 60)
+    print(f" node_rank:     {server.node_rank}/{server.nnodes}")
+    print(f" dp:            {server.data_parallel_size} "
+          f"(local={server.data_parallel_size_local}, "
+          f"start_rank={server.data_parallel_start_rank})")
+    print(f" dp address:    {server.data_parallel_address}:"
+          f"{server.data_parallel_rpc_port}")
+    print(f" local GPUs:    {server.local_world_size}")
+    print(f" log dir:       {server.log_dir}")
+    print("=" * 60 + "\n")
+
+    with server:
+        print("Headless worker up; waiting for the job to finish.")
+        try:
+            while True:
+                time.sleep(60)
+                if not server.is_running():
+                    raise SystemExit(
+                        f"Headless worker exited (code {server.exit_code}).")
+        except KeyboardInterrupt:
+            print("Interrupt received; shutting down headless worker.")
+
+
 def phase2_agentic(config, eval_dataset, prompt_config, vectordb,
                    checkpoints_dir):
     """
@@ -332,27 +632,28 @@ def phase2_agentic(config, eval_dataset, prompt_config, vectordb,
     port = server_cfg.get("port", 8000)
     api_key = server_cfg.get("api_key", "ai4all")
 
+    # Promote parallelism flags from extra_args to first-class settings
+    expert_parallel, all2all_backend, max_num_seqs, leftover_args = (
+        _split_extra_args(server_cfg.get("extra_args", []), model_cfg))
+
+    dp_size = server_cfg.get("data_parallel_size", 1)
+    dp_size_local = server_cfg.get("data_parallel_size_local")
+    dp_start_rank = server_cfg.get("data_parallel_start_rank")
+    nnodes = server_cfg.get("nnodes", 1)
+    node_rank = server_cfg.get("node_rank", 0)
+
+    if dp_size > 1:
+        # GPUs this node must host = data_parallel_size_local x tensor_parallel_size
+        local_world = (dp_size_local or dp_size) * model_cfg.get(
+            "tensor_parallel_size", 2)
+        print(f"Data-parallel serving: dp={dp_size}, "
+              f"dp_local={dp_size_local}, tp="
+              f"{model_cfg.get('tensor_parallel_size', 2)}, "
+              f"nnodes={nnodes}, node_rank={node_rank} "
+              f"(this node needs {local_world} GPUs)")
+
     t_server_start = time.time()
-    with VLLMServerManager(
-            model_id=model_id,
-            served_model_name=model_cfg["model_id"],
-            port=port,
-            api_key=api_key,
-            tensor_parallel_size=model_cfg.get("tensor_parallel_size", 2),
-            gpu_memory_utilization=model_cfg.get("gpu_memory_utilization",
-                                                 0.92),
-            max_model_len=model_cfg.get("phase2_max_model_len",
-                                        model_cfg.get("max_model_len",
-                                                      131072)),
-            dtype=model_cfg.get("dtype", "auto"),
-            trust_remote_code=model_cfg.get("trust_remote_code", True),
-            enable_prefix_caching=True,
-            extra_args=server_cfg.get("extra_args", []),
-            host=server_cfg.get("host", "0.0.0.0"),
-            log_dir=server_cfg.get("log_dir"),
-            health_timeout=server_cfg.get("health_timeout", 600),
-            profile_imports=server_cfg.get("profile_imports", False),
-    ) as server:
+    with _build_phase2_server_manager(config) as server:
         t_server_ready = time.time() - t_server_start
         print(f"vLLM server ready in {t_server_ready:.1f}s")
 
@@ -460,6 +761,11 @@ def phase3_judge(config, all_outputs, evaluation_prompt, checkpoints_dir):
         # main model's, so FP8 is never accidentally applied to the judge.
         quantization=eval_cfg.get("quantization"),
         kv_cache_dtype=eval_cfg.get("kv_cache_dtype"),
+        # Likewise, the judge's expert-parallel layout is its own: the main
+        # model's all2all_backend (e.g. deepep_low_latency) is only valid for
+        # the main model's MoE architecture and DP layout.
+        enable_expert_parallel=eval_cfg.get("enable_expert_parallel", False),
+        all2all_backend=eval_cfg.get("all2all_backend"),
         # Judge-specific cap (independent of the main model's setting).
         max_num_seqs=eval_cfg.get("max_num_seqs"),
     )
@@ -534,10 +840,24 @@ def main():
         choices=["cpu", "cuda"],
         help="Device to use for embedding model (default: cuda)",
     )
+    parser.add_argument(
+        "--headless-worker",
+        action="store_true",
+        help="Serve Phase 2 as a headless data-parallel worker and block. "
+             "Used by the multi-node SLURM launcher on non-head nodes; the "
+             "same config file is shared, node placement comes from "
+             "VLLM_NODE_RANK/VLLM_DP_ADDRESS.",
+    )
     args = parser.parse_args()
 
     with open(args.config, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
+
+    # Headless DP worker mode: this node only joins the DP group and serves
+    # traffic; it runs no pipeline phases and is torn down with the job.
+    if args.headless_worker:
+        serve_headless_worker(config)
+        return
 
     dataset_name = "m-ric/huggingface_doc"
     RESULTS_DIR = Path("results")
@@ -705,6 +1025,12 @@ def main():
             model_cfg["model_id"],
             "tensor_parallel_size":
             model_cfg.get("tensor_parallel_size"),
+            "max_num_seqs":
+            model_cfg.get("max_num_seqs"),
+            "enable_expert_parallel":
+            model_cfg.get("enable_expert_parallel"),
+            "all2all_backend":
+            model_cfg.get("all2all_backend"),
             "gpu_memory_utilization":
             model_cfg.get("gpu_memory_utilization"),
             "max_model_len":
@@ -728,6 +1054,32 @@ def main():
             server_cfg.get("port"),
             "extra_args":
             server_cfg.get("extra_args"),
+            "data_parallel_size":
+            server_cfg.get("data_parallel_size"),
+            "data_parallel_size_local":
+            server_cfg.get("data_parallel_size_local"),
+            "data_parallel_start_rank":
+            server_cfg.get("data_parallel_start_rank"),
+            "data_parallel_backend":
+            server_cfg.get("data_parallel_backend"),
+            "data_parallel_hybrid_lb":
+            server_cfg.get("data_parallel_hybrid_lb"),
+            "data_parallel_external_lb":
+            server_cfg.get("data_parallel_external_lb"),
+            "enable_expert_parallel":
+            server_cfg.get("enable_expert_parallel",
+                           model_cfg.get("enable_expert_parallel")),
+            "all2all_backend":
+            server_cfg.get("all2all_backend",
+                           model_cfg.get("all2all_backend")),
+            "headless":
+            server_cfg.get("headless"),
+            "nnodes":
+            server_cfg.get("nnodes"),
+            "node_rank":
+            server_cfg.get("node_rank"),
+            "max_num_seqs":
+            model_cfg.get("max_num_seqs"),
             "max_model_len":
             model_cfg.get("phase2_max_model_len",
                           model_cfg.get("max_model_len")),

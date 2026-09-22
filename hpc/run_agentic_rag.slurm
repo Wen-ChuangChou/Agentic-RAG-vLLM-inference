@@ -22,6 +22,9 @@
 #SBATCH --job-name=agentic-rag
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
+# Node count / time are overridden on the command line to match the recipe's
+# data-parallel layout, e.g. for 2 nodes x 4 GPUs:
+#   sbatch --nodes=2 --time=04:00:00 hpc/run_agentic_rag.slurm recipes/GLM-5.3-Flash.yaml
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=4
@@ -100,16 +103,61 @@ JUDGE_MODEL_PATH="${VLLM_JUDGE_MODEL_PATH:-$(python -c "import yaml; print(yaml.
 
 mkdir -p logs
 
+# ==========================================================================
+# Multi-node data-parallel vLLM placement
+# ==========================================================================
+# The recipe declares data_parallel_size / nnodes / data_parallel_size_local.
+# When DP spans more than one node, vLLM uses internal load balancing: exactly
+# one node (rank 0) runs the HTTP API server, and every other node runs a
+# headless worker that joins the same DP group. Both read the same recipe; only
+# these environment variables differ per node.
+#
+# RAG_CONFIG_NNODES is the recipe's node count; if it is >1 we require the
+# SLURM allocation to match, otherwise the DP group can never form and startup
+# would hang until the health timeout.
+read -r RAG_CFG_NNODES RAG_CFG_DP RAG_CFG_DPL < <(
+    python -c "import yaml; s=yaml.safe_load(open('${RAG_CONFIG}')).get('server',{}); print(s.get('nnodes',1), s.get('data_parallel_size',1), s.get('data_parallel_size_local', 0))"
+)
+RAG_CFG_NNODES="${RAG_CFG_NNODES//[^0-9]/}"
+export VLLM_NNODES="${RAG_CFG_NNODES}"
+
+DP_RANKS_PER_NODE=$(( SLURM_NTASKS_PER_NODE * RAG_CFG_DPL ))
+if (( RAG_CFG_NNODES > 1 )); then
+    export VLLM_DP_RPC_PORT="${VLLM_DP_RPC_PORT:-6789}"
+    if (( SLURM_JOB_NUM_NODES < RAG_CFG_NNODES )); then
+        echo "ERROR: recipe '${RAG_CONFIG}' needs ${RAG_CFG_NNODES} nodes for " \
+             "data_parallel_size=${RAG_CFG_DP}, but this job allocated " \
+             "${SLURM_JOB_NUM_NODES}. Re-submit with --nodes=${RAG_CFG_NNODES}." >&2
+        exit 1
+    fi
+    # Resolve the head node and its IP; every node needs the address to join
+    # the DP rendezvous (vLLM would otherwise default to 127.0.0.1).
+    mapfile -t NODELIST < <(scontrol show hostname "${SLURM_JOB_NODELIST}")
+    export VLLM_HEAD_NODE="${NODELIST[0]}"
+    export VLLM_DP_ADDRESS="$(srun --nodes=1 --ntasks=1 -w "${VLLM_HEAD_NODE}" \
+        bash -c "hostname --ip-address | awk '{print \$1}'")"
+    export VLLM_DP_START_RANK="${DP_RANKS_PER_NODE}"
+else
+    export VLLM_DP_ADDRESS=""
+    export VLLM_DP_START_RANK=""
+fi
+
 echo "============================================================"
 echo " Hybrid Agentic RAG Pipeline"
 echo "============================================================"
 echo " Start time:        $(date)"
 echo " Job ID:            ${SLURM_JOB_ID}"
 echo " Node:              $(hostname)"
-echo " GPUs:              ${SLURM_GPUS_PER_NODE}"
+echo " Nodes:             ${SLURM_JOB_NUM_NODES}"
+echo " GPUs:              ${SLURM_GPUS_PER_NODE} per node"
 echo " Model:             ${MODEL_NAME}"
 echo " Judge:             ${JUDGE_MODEL}"
 echo " Config:            ${RAG_CONFIG}"
+echo " DP size:           ${RAG_CFG_DP} (local ${RAG_CFG_DPL}/node, nnodes ${RAG_CFG_NNODES})"
+if (( RAG_CFG_NNODES > 1 )); then
+echo " DP head node:      ${VLLM_HEAD_NODE} (${VLLM_DP_ADDRESS}:${VLLM_DP_RPC_PORT})"
+echo " DP start rank(node1): ${VLLM_DP_START_RANK}"
+fi
 echo " NVMe staging:      ${USE_NVME}"
 echo " Local Python env:  ${USE_LOCAL_ENV}"
 echo "============================================================"
@@ -458,7 +506,63 @@ echo "============================================================"
 echo ""
 
 EXIT_CODE=0
-srun "${RAG_PYTHON}" -u agentic_rag.py --config "${RAG_CONFIG}" "$@" || EXIT_CODE=$?
+if (( RAG_CFG_NNODES > 1 )); then
+    # Multi-node DP: start one headless worker per non-head node, then run the
+    # pipeline (which hosts the API server) on the head node. All nodes must be
+    # up before the head starts serving, because they share a DP rendezvous.
+    WORKER_PIDS=()
+    for (( i = 1; i < RAG_CFG_NNODES; i++ )); do
+        node="${NODELIST[$i]}"
+        echo "Starting headless DP worker on ${node} (node_rank=${i}) ..."
+        srun --nodes=1 --ntasks=1 --exclusive -w "${node}" \
+            env VLLM_NODE_RANK="${i}" \
+                VLLM_DP_START_RANK="$(( i * DP_RANKS_PER_NODE ))" \
+                VLLM_DP_ADDRESS="${VLLM_DP_ADDRESS}" \
+                VLLM_DP_RPC_PORT="${VLLM_DP_RPC_PORT}" \
+                VLLM_HEADLESS=1 \
+            "${RAG_PYTHON}" -u agentic_rag.py --config "${RAG_CONFIG}" \
+                --headless-worker &
+        WORKER_PIDS+=("$!")
+    done
+
+    # Kill the workers whenever this script exits so they never outlive the job.
+    kill_workers() {
+        for pid in "${WORKER_PIDS[@]:-}"; do
+            [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || true
+        done
+    }
+    trap 'kill_workers; cleanup_job_tmp' EXIT
+
+    # Barrier: let the workers get past `srun` launch and start binding their
+    # GPUs before the head node opens the DP rendezvous. The head's own server
+    # startup dominates (model load ~15 min), so a short settle avoids the head
+    # timing out its DP handshake against a not-yet-started worker.
+    WORKER_SETTLE="${VLLM_DP_WORKER_SETTLE:-60}"
+    echo "Waiting ${WORKER_SETTLE}s for headless workers to initialize ..."
+    sleep "${WORKER_SETTLE}"
+
+    # Fail fast if a worker died on launch rather than blocking until the head's
+    # health timeout (~40 min) reports an unexplained DP handshake failure.
+    for pid in "${WORKER_PIDS[@]}"; do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            echo "ERROR: a headless DP worker exited during startup. See the" \
+                 "worker output above / logs/exports for the failure." >&2
+            exit 1
+        fi
+    done
+
+    echo "Launching head node pipeline (node_rank=0, API server) ..."
+    srun --nodes=1 --ntasks=1 --exclusive -w "${VLLM_HEAD_NODE}" \
+        env VLLM_NODE_RANK=0 VLLM_HEADLESS=0 \
+            VLLM_DP_ADDRESS="${VLLM_DP_ADDRESS}" \
+            VLLM_DP_RPC_PORT="${VLLM_DP_RPC_PORT}" \
+        "${RAG_PYTHON}" -u agentic_rag.py --config "${RAG_CONFIG}" "$@" \
+        || EXIT_CODE=$?
+
+    kill_workers
+else
+    srun "${RAG_PYTHON}" -u agentic_rag.py --config "${RAG_CONFIG}" "$@" || EXIT_CODE=$?
+fi
 
 # ==========================================================================
 # Cleanup & Timing report
