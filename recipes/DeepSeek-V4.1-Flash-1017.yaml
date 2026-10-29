@@ -30,7 +30,7 @@ model:
   temperature: 1.0                          # DeepSeek-V4-Flash recommended temperature
   top_p: 0.95                                # DeepSeek-V4-Flash recipe default (0.95 is also acceptable)
   max_tokens: 4096                          # Increase to 4096+ if reasoning traces get truncated
-  enforce_eager: true                       # Keep true for Hopper/CSA+HCA stability if needed
+  enforce_eager: false                      # Test breakable CUDA graph mode on Hopper SM90
   moe_backend: "marlin"                     # Marlin supports MXFP4 with SILU activation on Hopper SM90 (Triton only supports SwiGLU)
   offline_timeout: 3600
 

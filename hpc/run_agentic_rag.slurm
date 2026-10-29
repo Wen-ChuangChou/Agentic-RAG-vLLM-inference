@@ -575,6 +575,7 @@ export NCCL_CROSS_NIC=1                                  # Enable multi-HCA rout
 export NCCL_DEBUG=WARN                                   # Log actionable NCCL warnings without spamming
 export NCCL_DEBUG_SUBSYS=INIT,COLL,ENV
 export VLLM_RAY_DP_PACK_STRATEGY=strict
+export VLLM_USE_BREAKABLE_CUDAGRAPH=1
 
 # ==========================================================================
 # Start Ray cluster across nodes (only when Ray backend is configured)
@@ -620,7 +621,8 @@ export NCCL_CROSS_NIC=1; \
 export NCCL_DEBUG=WARN; \
 export NCCL_DEBUG_SUBSYS=INIT,COLL,ENV; \
 export VLLM_MOE_USE_DEEP_GEMM=${VLLM_MOE_USE_DEEP_GEMM:-0}; \
-export VLLM_RAY_DP_PACK_STRATEGY=strict;"
+export VLLM_RAY_DP_PACK_STRATEGY=strict; \
+export VLLM_USE_BREAKABLE_CUDAGRAPH=1;"
 
         for WORKER in ${WORKER_NODES}; do
             ssh -o BatchMode=yes -o StrictHostKeyChecking=no "${WORKER}" \

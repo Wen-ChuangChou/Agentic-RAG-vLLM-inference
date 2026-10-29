@@ -925,6 +925,13 @@ def main():
     dataset_name = "m-ric/huggingface_doc"
     RESULTS_DIR = Path("results")
     CHECKPOINTS_DIR = Path("checkpoints")
+    if args.test_ids:
+        test_tag = "_".join(str(i) for i in args.test_ids[:5])
+        CHECKPOINTS_DIR = Path(f"checkpoints/test_{test_tag}")
+        RESULTS_DIR = Path(f"results/test_{test_tag}")
+    elif args.test:
+        CHECKPOINTS_DIR = Path(f"checkpoints/test_{args.test}")
+        RESULTS_DIR = Path(f"results/test_{args.test}")
     CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
