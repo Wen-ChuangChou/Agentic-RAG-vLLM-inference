@@ -57,6 +57,7 @@ class VLLMServerManager:
         enforce_eager: bool = False,
         moe_backend: Optional[str] = None,
         attention_backend: Optional[str] = None,
+        api_server_count: Optional[int] = 1,
         extra_args: Optional[List[str]] = None,
         health_timeout: int = 600,
         health_poll_interval: int = 10,
@@ -83,6 +84,7 @@ class VLLMServerManager:
         self.enforce_eager = enforce_eager
         self.moe_backend = moe_backend
         self.attention_backend = attention_backend
+        self.api_server_count = api_server_count
         self.extra_args = extra_args or []
         self.health_timeout = health_timeout
         self.health_poll_interval = health_poll_interval
@@ -134,6 +136,8 @@ class VLLMServerManager:
             cmd.extend(["--moe-backend", str(self.moe_backend)])
         if self.attention_backend and "--attention-backend" not in self.extra_args:
             cmd.extend(["--attention-backend", str(self.attention_backend)])
+        if self.api_server_count is not None and "--api-server-count" not in self.extra_args and "-asc" not in self.extra_args:
+            cmd.extend(["--api-server-count", str(self.api_server_count)])
             
         cmd.append("--disable-custom-all-reduce")
         cmd.extend(self.extra_args)

@@ -324,7 +324,10 @@ def phase1_offline_batch(config, eval_dataset, retriever_tool,
         # Worker nodes (ranks 1..N-1): wait for head node to complete Phase 1
         if (dp_args or {}).get("dp_node_rank", 0) != 0:
             print(f"\n[DP Node {dp_args['dp_node_rank']}] Waiting for Phase 1 batch completions on head node...")
+            abort_marker = CHECKPOINTS_DIR / f"{model_name}_aborted.txt"
             while not (rag_ckpt.exists() and vanilla_ckpt.exists()):
+                if abort_marker.exists():
+                    raise RuntimeError(f"Head node aborted Phase 1: {abort_marker.read_text(errors='replace')}")
                 time.sleep(3)
             print(f"[DP Node {dp_args['dp_node_rank']}] Phase 1 completion detected.")
             return [], [], {"cached": True}
@@ -345,6 +348,7 @@ def phase1_offline_batch(config, eval_dataset, retriever_tool,
                 served_model_name=model_cfg["model_id"],
                 port=port,
                 api_key=api_key,
+                api_server_count=server_cfg.get("api_server_count", 1),
                 tensor_parallel_size=model_cfg.get("tensor_parallel_size", 1),
                 data_parallel_size=model_cfg.get("data_parallel_size"),
                 data_parallel_size_local=model_cfg.get("data_parallel_size_local"),
@@ -658,6 +662,7 @@ def phase2_agentic(config, eval_dataset, prompt_config, vectordb,
             served_model_name=model_cfg["model_id"],
             port=port,
             api_key=api_key,
+            api_server_count=server_cfg.get("api_server_count", 1),
             tensor_parallel_size=model_cfg.get("tensor_parallel_size", 1),
             data_parallel_size=model_cfg.get("data_parallel_size"),
             data_parallel_size_local=model_cfg.get("data_parallel_size_local"),
@@ -996,62 +1001,80 @@ def main():
         "dp_master_port": args.dp_master_port,
     }
 
-    # ==================================================================
-    #  Phase 1 — Offline Batch (Standard RAG + Vanilla)
-    # ==================================================================
-    rag_results, vanilla_results, phase1_timing = phase1_offline_batch(
-        config, eval_dataset, retriever_tool, CHECKPOINTS_DIR, dp_args=dp_args)
+    abort_marker = CHECKPOINTS_DIR / f"{model_name}_aborted.txt"
+    if dp_args.get("dp_node_rank", 0) == 0 and abort_marker.exists():
+        abort_marker.unlink(missing_ok=True)
 
-    # GPU cleanup between Phase 1 and Phase 2
-    _gpu_cleanup("Phase 1")
+    try:
+        # ==================================================================
+        #  Phase 1 — Offline Batch (Standard RAG + Vanilla)
+        # ==================================================================
+        rag_results, vanilla_results, phase1_timing = phase1_offline_batch(
+            config, eval_dataset, retriever_tool, CHECKPOINTS_DIR, dp_args=dp_args)
 
-    # ==================================================================
-    #  Phase 2 — Async Agentic RAG
-    # ==================================================================
-    if dp_args.get("dp_node_rank", 0) == 0:
-        agentic_results, phase2_timing = phase2_agentic(config, eval_dataset,
-                                                        prompt_config, vectordb,
-                                                        CHECKPOINTS_DIR)
-    else:
-        # Worker nodes: wait for Head node to complete Phase 2
-        # (vLLM server started by Head node uses Ray workers across all nodes)
-        summary_ckpt = CHECKPOINTS_DIR / f"{model_name}_phase2_summary.json"
-        print(f"\n[DP Node {dp_args['dp_node_rank']}] Waiting for Phase 2 to complete on head node...")
-        while not summary_ckpt.exists():
-            time.sleep(3)
-        print(f"[DP Node {dp_args['dp_node_rank']}] Phase 2 completion detected.")
-        agentic_results, phase2_timing = [], {}
+        # GPU cleanup between Phase 1 and Phase 2
+        _gpu_cleanup("Phase 1")
 
-    # GPU cleanup between Phase 2 and Phase 3
-    _gpu_cleanup("Phase 2")
+        # ==================================================================
+        #  Phase 2 — Async Agentic RAG
+        # ==================================================================
+        if dp_args.get("dp_node_rank", 0) == 0:
+            agentic_results, phase2_timing = phase2_agentic(config, eval_dataset,
+                                                            prompt_config, vectordb,
+                                                            CHECKPOINTS_DIR)
+        else:
+            # Worker nodes: wait for Head node to complete Phase 2
+            # (vLLM server started by Head node uses Ray workers across all nodes)
+            summary_ckpt = CHECKPOINTS_DIR / f"{model_name}_phase2_summary.json"
+            abort_marker = CHECKPOINTS_DIR / f"{model_name}_aborted.txt"
+            print(f"\n[DP Node {dp_args['dp_node_rank']}] Waiting for Phase 2 to complete on head node...")
+            while not summary_ckpt.exists():
+                if abort_marker.exists():
+                    raise RuntimeError(f"Head node aborted Phase 2: {abort_marker.read_text(errors='replace')}")
+                time.sleep(3)
+            print(f"[DP Node {dp_args['dp_node_rank']}] Phase 2 completion detected.")
+            agentic_results, phase2_timing = [], {}
 
-    # ==================================================================
-    #  Phase 3 — Offline Judge Evaluation
-    # ==================================================================
-    if dp_args.get("dp_node_rank", 0) != 0:
-        # Load Phase 1 & 2 results from shared checkpoints so prompt building matches head node
-        rag_ckpt = CHECKPOINTS_DIR / f"{model_name}_phase1_rag.json"
-        vanilla_ckpt = CHECKPOINTS_DIR / f"{model_name}_phase1_vanilla.json"
-        summary_ckpt = CHECKPOINTS_DIR / f"{model_name}_phase2_summary.json"
-        cached_rag = load_phase_results(rag_ckpt)
-        cached_vanilla = load_phase_results(vanilla_ckpt)
-        cached_agentic = load_phase_results(summary_ckpt)
-        rag_results = cached_rag[0] if cached_rag else []
-        vanilla_results = cached_vanilla[0] if cached_vanilla else []
-        agentic_results = cached_agentic[0] if cached_agentic else []
+        # GPU cleanup between Phase 2 and Phase 3
+        _gpu_cleanup("Phase 2")
 
-    all_outputs = {
-        "agentic_rag": agentic_results,
-        "standard_rag": rag_results,
-        "standard": vanilla_results,
-    }
+        # ==================================================================
+        #  Phase 3 — Offline Judge Evaluation
+        # ==================================================================
+        if dp_args.get("dp_node_rank", 0) != 0:
+            # Load Phase 1 & 2 results from shared checkpoints so prompt building matches head node
+            rag_ckpt = CHECKPOINTS_DIR / f"{model_name}_phase1_rag.json"
+            vanilla_ckpt = CHECKPOINTS_DIR / f"{model_name}_phase1_vanilla.json"
+            summary_ckpt = CHECKPOINTS_DIR / f"{model_name}_phase2_summary.json"
+            cached_rag = load_phase_results(rag_ckpt)
+            cached_vanilla = load_phase_results(vanilla_ckpt)
+            cached_agentic = load_phase_results(summary_ckpt)
+            rag_results = cached_rag[0] if cached_rag else []
+            vanilla_results = cached_vanilla[0] if cached_vanilla else []
+            agentic_results = cached_agentic[0] if cached_agentic else []
 
-    judge_results, t_phase3_elapsed = phase3_judge(
-        config, all_outputs, evaluation_prompt["prompt"], CHECKPOINTS_DIR, dp_args=dp_args)
+        all_outputs = {
+            "agentic_rag": agentic_results,
+            "standard_rag": rag_results,
+            "standard": vanilla_results,
+        }
 
-    if dp_args.get("dp_node_rank", 0) != 0:
-        print(f"\n[DP Node {dp_args['dp_node_rank']}] Pipeline finished successfully.")
-        return
+        judge_results, t_phase3_elapsed = phase3_judge(
+            config, all_outputs, evaluation_prompt["prompt"], CHECKPOINTS_DIR, dp_args=dp_args)
+
+        if dp_args.get("dp_node_rank", 0) != 0:
+            print(f"\n[DP Node {dp_args['dp_node_rank']}] Pipeline finished successfully.")
+            return
+    except BaseException as e:
+        if dp_args.get("dp_node_rank", 0) == 0:
+            try:
+                abort_marker.write_text(f"{type(e).__name__}: {e}\n")
+            except Exception:
+                pass
+        raise
+
+    if dp_args.get("dp_node_rank", 0) == 0 and abort_marker.exists():
+        abort_marker.unlink(missing_ok=True)
 
     # ==================================================================
     #  Scoring & Results

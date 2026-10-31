@@ -40,6 +40,7 @@ server:
   port: 8000
   api_key: "ai4all"
   host: "0.0.0.0"
+  api_server_count: 1                       # Single API server avoids ZMQ TOCTOU port race on Ray DP
   extra_args: ["--reasoning-parser", "deepseek_v4", "--default-chat-template-kwargs", '{"thinking": true, "reasoning_effort": "high"}']
 
 # === Evaluation judge model (Phase 3) ===

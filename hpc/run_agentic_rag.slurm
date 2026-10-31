@@ -786,7 +786,7 @@ echo ""
 EXIT_CODE=0
 if [ "${NUM_NODES}" -gt 1 ] && [ "${DP_SIZE}" -gt 1 ]; then
     echo "Launching multi-node pipeline across ${NUM_NODES} nodes (${NUM_NODES} tasks total, 1 task/node)..."
-    srun --nodes="${NUM_NODES}" --ntasks="${NUM_NODES}" \
+    srun --kill-on-bad-exit=1 --nodes="${NUM_NODES}" --ntasks="${NUM_NODES}" \
         "${RAG_PYTHON}" -u agentic_rag.py --config "${RAG_CONFIG}" "$@" || EXIT_CODE=$?
 else
     echo "Launching single-node pipeline on ${HEAD_NODE}..."
