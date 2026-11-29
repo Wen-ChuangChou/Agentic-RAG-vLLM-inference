@@ -28,7 +28,7 @@ model:
     clear_thinking: true  
   temperature: 1.0                          # GLM-5.3 recommended reasoning temperature
   top_p: 0.95  
-  max_tokens: 1024
+  max_tokens: 4096
   enforce_eager: true                       # Workaround for Hopper TMA descriptor crash
   moe_backend: "triton"                     # Use Triton MoE to prevent DeepGEMM NaN/exclamation mark bug
   offline_timeout: 3600
@@ -58,6 +58,8 @@ evaluation:
 # === Async agentic settings (Phase 2) ===
 async:
   concurrency: 8                           # Number of concurrent agentic queries across 8 DP replicas
+  request_timeout: 180.0                    # 3 minutes per LLM call (handles reasoning + JIT)
+  agent_timeout: 600.0                      # 10 minutes total per question (budget for multi-turn search & answer)
   checkpoint_interval: 5                    # Save checkpoint every N completions
   planning_interval: 5                      # Number of steps before replanning
   max_steps: 30                             # Maximum execution steps per agent
