@@ -177,7 +177,7 @@ def plot_scores(results_dir, scores_list):
                      fontweight='bold',
                      rotation=45)
 
-    legend = plt.legend(bbox_to_anchor=(0.7 + len(df) * 0.05, 1.05),
+    legend = plt.legend(bbox_to_anchor=(0.6 + len(df) * 0.05, 1.05),
                         loc='upper left',
                         frameon=False,
                         fontsize=10)

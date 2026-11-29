@@ -87,6 +87,22 @@ def read_results(results_dir: str):
     return rows
 
 
+def wrap_model_name(name: str, max_len: int = 16) -> str:
+    """Wrap a model name into two lines at the '-' closest to the midpoint if longer than max_len."""
+    if len(name) <= max_len:
+        return name
+
+    hyphen_indices = [
+        i for i, ch in enumerate(name[:-1]) if ch == "-" and i > 0
+    ]
+    if not hyphen_indices:
+        return name
+
+    mid = len(name) / 2
+    split_idx = min(hyphen_indices, key=lambda i: abs(i - mid))
+    return name[:split_idx + 1] + "\n" + name[split_idx + 1:]
+
+
 def plot_stacked_bars(results_dir, rows):
     """
     Plot a stacked bar chart.
@@ -194,12 +210,13 @@ def plot_stacked_bars(results_dir, rows):
         if group_end >= group_start:  # only if at least one bar was drawn
             group_center = ((group_start) * (bar_width + 0.05) + (group_end) *
                             (bar_width + 0.05)) / 2
-            model_label = df.loc[df["source"] == src, "model_name"].iloc[0]
+            model_name = df.loc[df["source"] == src, "model_name"].iloc[0]
 
             # Append superscript star(s) for duplicate model names
-            seen_models[model_label] = seen_models.get(model_label, 0) + 1
-            if seen_models[model_label] > 1:
-                model_label += "*" * (seen_models[model_label] - 1)
+            seen_models[model_name] = seen_models.get(model_name, 0) + 1
+            model_label = wrap_model_name(model_name)
+            if seen_models[model_name] > 1:
+                model_label += "*" * (seen_models[model_name] - 1)
 
             ax.text(group_center,
                     -27,
