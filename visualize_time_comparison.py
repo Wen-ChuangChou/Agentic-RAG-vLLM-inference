@@ -8,7 +8,7 @@ six bars: Agentic-RAG (API / vLLM), Standard-RAG (API / vLLM), and
 Vanilla LLM (API / vLLM).
 
 Usage:
-    python visualize_time_comparison.py MiniMax-M2.7 Qwen3.6-35B Qwen3.5-122B 
+    python visualize_time_comparison.py Deepseek-V4.1-Flash-1017 Qwen3.8-Flash MiniMax-M2.7 Qwen3.6-35B Qwen3.5-122B
 """
 
 import argparse
@@ -92,6 +92,22 @@ def extract_times(model_name: str):
     vllm_times = [agentic_vllm, standard_vllm, vanilla_vllm]
 
     return api_times, vllm_times
+
+
+def wrap_model_name(name: str, max_len: int = 16) -> str:
+    """Wrap a model name into two lines at the '-' closest to the midpoint if longer than max_len."""
+    if len(name) <= max_len:
+        return name
+
+    hyphen_indices = [
+        i for i, ch in enumerate(name[:-1]) if ch == "-" and i > 0
+    ]
+    if not hyphen_indices:
+        return name
+
+    mid = len(name) / 2
+    split_idx = min(hyphen_indices, key=lambda i: abs(i - mid))
+    return name[:split_idx + 1] + "\n" + name[split_idx + 1:]
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +195,9 @@ def plot_time_comparison(models: list[str]):
 
     # Axes ----------------------------------------------------------------
     ax.set_xticks(x_centres)
-    ax.set_xticklabels(models, fontsize=12, color="white")
+    ax.set_xticklabels([wrap_model_name(m) for m in models],
+                       fontsize=12,
+                       color="white")
     ax.set_ylabel("Time (minutes)", fontsize=12, color="white")
     ax.set_title(
         "Inference Time: Remote API  vs  Local vLLM Serving",
@@ -187,7 +205,7 @@ def plot_time_comparison(models: list[str]):
         color="white",
         pad=20,
     )
-    ax.tick_params(axis="y", colors="white", labelsize=11)
+    ax.tick_params(axis="y", colors="white", labelsize=12)
     ax.tick_params(axis="x", colors="white")
     ax.tick_params(axis="y", left=False)
 
@@ -211,7 +229,7 @@ def plot_time_comparison(models: list[str]):
         ordered_labels,
         loc="upper right",
         frameon=False,
-        fontsize=8,
+        fontsize=10,
         ncol=2,
         columnspacing=1.5,
         title="  API                   vLLM",

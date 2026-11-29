@@ -223,9 +223,8 @@ def plot_stacked_bars(results_dir, rows):
                     model_label,
                     ha='center',
                     va='top',
-                    fontsize=10,
-                    color='white',
-                    fontweight='bold')
+                    fontsize=12,
+                    color='white')
 
         bar_idx += 1  # extra gap between experiment groups
 
@@ -238,12 +237,14 @@ def plot_stacked_bars(results_dir, rows):
                        color='white')
 
     # Y-axis
+    ax.set_xlim(-bar_width / 2 - 0.12,
+                (bar_idx - 2) * (bar_width + 0.05) + bar_width / 2 + 0.12)
     ax.set_ylim(0, 108)
     ax.set_yticks([0, 20, 40, 60, 80, 100])
     ax.set_yticklabels(['0%', '20%', '40%', '60%', '80%', '100%'],
                        color='white',
-                       fontsize=11)
-    ax.tick_params(axis='y', left=False)
+                       fontsize=12)
+    ax.tick_params(axis='y', left=False, pad=2)
 
     # Add percentage labels inside each segment (if large enough)
     for container in ax.containers:
@@ -255,7 +256,7 @@ def plot_stacked_bars(results_dir, rows):
                         f'{height:.0f}%',
                         ha='center',
                         va='center',
-                        fontsize=8,
+                        fontsize=8.5,
                         color='white',
                         fontweight='bold')
 
@@ -274,7 +275,7 @@ def plot_stacked_bars(results_dir, rows):
     # Reverse so that "Wrong (0)" appears first (top of legend matches top of bar)
     legend = ax.legend(handles[::-1],
                        labels[::-1],
-                       bbox_to_anchor=(0.8, 1.15),
+                       bbox_to_anchor=(0.9, 1.15),
                        loc='upper left',
                        frameon=False,
                        fontsize=10)
