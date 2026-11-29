@@ -324,7 +324,7 @@ def phase1_offline_batch(config, eval_dataset, retriever_tool,
         # Worker nodes (ranks 1..N-1): wait for head node to complete Phase 1
         if (dp_args or {}).get("dp_node_rank", 0) != 0:
             print(f"\n[DP Node {dp_args['dp_node_rank']}] Waiting for Phase 1 batch completions on head node...")
-            abort_marker = CHECKPOINTS_DIR / f"{model_name}_aborted.txt"
+            abort_marker = checkpoints_dir / f"{model_name}_aborted.txt"
             while not (rag_ckpt.exists() and vanilla_ckpt.exists()):
                 if abort_marker.exists():
                     raise RuntimeError(f"Head node aborted Phase 1: {abort_marker.read_text(errors='replace')}")
